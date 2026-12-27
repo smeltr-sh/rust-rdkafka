@@ -45,7 +45,7 @@ use std::ffi::{CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
-use std::os::raw::c_void;
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::slice;
 use std::str;
@@ -205,6 +205,18 @@ impl<'a, K: ToBytes + ?Sized, P: ToBytes + ?Sized> BaseRecord<'a, K, P, ()> {
     }
 }
 
+/// Passes a broker's delay on to the producer's context, which [`Client::new_context_arc`] makes the client's opaque.
+unsafe extern "C" fn throttle_cb<Part: Partitioner, C: ProducerContext<Part>>(
+    _client: *mut RDKafka,
+    _broker_name: *const c_char,
+    _broker_id: i32,
+    throttle_time_ms: c_int,
+    opaque: *mut c_void,
+) {
+    let context = &*(opaque as *const C);
+    context.throttle(Duration::from_millis(throttle_time_ms.max(0) as u64));
+}
+
 unsafe extern "C" fn partitioner_cb<Part: Partitioner, C: ProducerContext<Part>>(
     topic: *const RDKafkaTopic,
     keydata: *const c_void,
@@ -281,6 +293,9 @@ where
                     | rdsys::RD_KAFKA_EVENT_ERROR
                     | rdsys::RD_KAFKA_EVENT_OAUTHBEARER_TOKEN_REFRESH,
             )
+        };
+        unsafe {
+            rdsys::rd_kafka_conf_set_throttle_cb(native_config.ptr(), Some(throttle_cb::<Part, C>))
         };
         let client = Client::new_context_arc(
             config,
@@ -818,5 +833,46 @@ where
             };
         }
         trace!("ThreadedProducer destroyed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::client::ClientContext;
+    use crate::message::DeliveryResult;
+
+    #[derive(Default)]
+    struct Delays(Mutex<Vec<Duration>>);
+
+    impl ClientContext for Delays {}
+
+    impl ProducerContext for Delays {
+        type DeliveryOpaque = ();
+
+        fn delivery(&self, _: &DeliveryResult<'_>, _: ()) {}
+
+        fn throttle(&self, delay: Duration) {
+            self.0.lock().unwrap().push(delay);
+        }
+    }
+
+    /// The callback reaches the context through the opaque librdkafka hands it, which is the client's own.
+    #[test]
+    fn test_throttle_reaches_the_context() {
+        let producer = ClientConfig::new()
+            .create_with_context::<_, BaseProducer<_>>(Delays::default())
+            .unwrap();
+        let native = producer.client().native_ptr();
+        for ms in [250, 0] {
+            unsafe {
+                let opaque = rdsys::rd_kafka_opaque(native);
+                throttle_cb::<NoCustomPartitioner, Delays>(native, ptr::null(), 1, ms, opaque)
+            };
+        }
+        let delays = producer.context().0.lock().unwrap();
+        assert_eq!(*delays, [Duration::from_millis(250), Duration::ZERO]);
     }
 }

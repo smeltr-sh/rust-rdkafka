@@ -4,7 +4,8 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 ## Unreleased
 
-None
+* Add `ProducerContext::throttle`, called for each response to a request that a
+  broker delays for a quota.
 
 ## 0.40.0 (2026-11-21)
 
